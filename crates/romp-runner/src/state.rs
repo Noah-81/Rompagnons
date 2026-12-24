@@ -45,6 +45,7 @@ pub struct StateManager {
     save_dir: PathBuf,
     states_dir: PathBuf,
     last_saved_sram: Option<Vec<u8>>,
+    sram_file: Vec<u8>,
     last_check: Instant,
 }
 
@@ -54,6 +55,7 @@ impl StateManager {
             save_dir: save_dir.to_path_buf(),
             states_dir: states_dir.to_path_buf(),
             last_saved_sram: None,
+            sram_file: Vec::new(),
             last_check: Instant::now(),
         }
     }
@@ -68,15 +70,11 @@ impl StateManager {
             return;
         };
         match std::fs::read(self.sram_path()) {
-            Ok(bytes) if bytes.len() == region.len() => {
-                region.copy_from_slice(&bytes);
-                info!(len = bytes.len(), "SRAM loaded");
+            Ok(bytes) => {
+                fill_sram(region, &bytes);
+                info!(file = bytes.len(), core = region.len(), "SRAM loaded");
+                self.sram_file = bytes;
             }
-            Ok(bytes) => warn!(
-                file = bytes.len(),
-                core = region.len(),
-                "SRAM size mismatch; ignoring file"
-            ),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => warn!("read SRAM: {e}"),
         }
@@ -97,12 +95,14 @@ impl StateManager {
         else {
             return false;
         };
-        if self.last_saved_sram.as_deref() == Some(&snapshot[..]) {
+        let last = self.last_saved_sram.as_deref();
+        let Some(file) = sram_to_write(&snapshot, last, &self.sram_file) else {
             return false;
-        }
-        match write_atomic(&self.sram_path(), &snapshot) {
+        };
+        match write_atomic(&self.sram_path(), &file) {
             Ok(()) => {
                 self.last_saved_sram = Some(snapshot);
+                self.sram_file = file;
                 true
             }
             Err(e) => {
@@ -165,6 +165,24 @@ impl StateManager {
     }
 }
 
+// A save of another size is still this game's save: mGBA reports 128 KiB until it has seen
+// which chip a GBA game uses, and other emulators add the cartridge's clock at the end.
+fn fill_sram(region: &mut [u8], file: &[u8]) {
+    let len = region.len().min(file.len());
+    region[..len].copy_from_slice(&file[..len]);
+}
+
+// None while the game has saved nothing: a core settling on a smaller size is no change, and
+// writing then would cut the file short. What the core has no room for stays in the file.
+fn sram_to_write(now: &[u8], last: Option<&[u8]>, file: &[u8]) -> Option<Vec<u8>> {
+    if last.is_some_and(|last| last.starts_with(now)) {
+        return None;
+    }
+    let mut data = now.to_vec();
+    data.extend_from_slice(file.get(now.len()..).unwrap_or_default());
+    Some(data)
+}
+
 // Some cores report a fixed maximum size and leave the rest zeroed; the zeros are
 // not stored, and come back as padding when the state is loaded.
 fn trimmed(data: &[u8]) -> &[u8] {
@@ -191,6 +209,41 @@ mod tests {
         assert_eq!(padded(stored.to_vec(), state.len()), state);
         assert_eq!(padded(state.to_vec(), 4), state);
         assert_eq!(trimmed(&[0, 0]), [0]);
+    }
+
+    #[test]
+    fn a_save_of_another_size_is_loaded_as_far_as_it_fits() {
+        let mut larger = [0xFF; 6];
+        fill_sram(&mut larger, &[1, 2, 3]);
+        assert_eq!(larger, [1, 2, 3, 0xFF, 0xFF, 0xFF]);
+        let mut smaller = [0xFF; 2];
+        fill_sram(&mut smaller, &[1, 2, 3]);
+        assert_eq!(smaller, [1, 2]);
+    }
+
+    #[test]
+    fn a_core_settling_on_a_smaller_size_does_not_rewrite_the_save() {
+        let last = [1, 2, 3, 0xFF, 0xFF, 0xFF];
+        assert_eq!(sram_to_write(&last[..2], Some(&last), &[1, 2, 3]), None);
+        assert_eq!(sram_to_write(&last[..4], Some(&last), &[1, 2, 3]), None);
+        let blank = [0xFF; 6];
+        assert_eq!(sram_to_write(&blank[..2], Some(&blank), &[]), None);
+    }
+
+    #[test]
+    fn a_changed_save_keeps_what_the_core_has_no_room_for() {
+        let last = [1, 2, 3, 4];
+        let clock = [1, 2, 3, 4, 77, 78];
+        assert_eq!(
+            sram_to_write(&[1, 9, 3, 4], Some(&last), &clock).unwrap(),
+            [1, 9, 3, 4, 77, 78]
+        );
+        assert_eq!(sram_to_write(&[1, 9], Some(&last), &[]).unwrap(), [1, 9]);
+        assert_eq!(
+            sram_to_write(&[1, 9, 5, 6], Some(&[1, 9]), &[1, 9]).unwrap(),
+            [1, 9, 5, 6]
+        );
+        assert_eq!(sram_to_write(&[1], None, &[]).unwrap(), [1]);
     }
 
     #[test]
