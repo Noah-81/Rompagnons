@@ -25,6 +25,7 @@ use std::time::Duration;
 use tokio::sync::watch;
 use tr::tr;
 
+pub type MissingKey = Box<dyn FnOnce(&GameWindow)>;
 pub type SavePorts = Box<dyn Fn(Vec<(u8, u32)>)>;
 /// A key change made from the pause menu's key panel, handed to the main window so it lands
 /// in the one `Mappings` it owns and is saved under the same `mappings` key. Returns what
@@ -87,6 +88,7 @@ pub struct GameOptions {
     /// Told when Vulkan fails, for a game that can be played again without it; the game then
     /// closes by itself.
     pub graphics_failed: Option<GraphicsFailed>,
+    pub missing_key: Option<MissingKey>,
     pub first_frame: Box<dyn Fn()>,
     pub options: Vec<(String, String)>,
     pub screen_layout: ScreenLayout,
@@ -241,6 +243,7 @@ pub fn run(
             install_system: false,
             disc_cache: None,
             graphics_failed: None,
+            missing_key: None,
             first_frame: Box::new(|| {}),
             options: as_romp.map_or_else(Vec::new, |id| crate::cores::default_options(id, vulkan)),
             screen_layout: as_romp.map_or(ScreenLayout::Single, crate::cores::screen_layout),
@@ -1844,6 +1847,9 @@ impl Game {
             }
             return true;
         }
+        if !self.primary().get_failure().is_empty() {
+            return false;
+        }
         if self.computer {
             let menu_key = text.chars().eq([char::from(slint::platform::Key::F12)]);
             if menu_key {
@@ -1883,11 +1889,12 @@ impl Game {
         if !active {
             self.capture_mouse(false);
         }
+        // Smoke tests must produce frames even when another window has focus.
         if active {
             if self.focus_paused.replace(false) && !self.menu_open.get() {
                 self.set_paused(false);
             }
-        } else if self.pause_unfocused.get() && !self.paused.get() {
+        } else if self.smoke.is_none() && self.pause_unfocused.get() && !self.paused.get() {
             self.focus_paused.set(true);
             self.set_paused(true);
         }
@@ -2127,10 +2134,12 @@ pub fn launch(
         let states_dir = opts.states_dir.clone();
         let vulkan = opts.vulkan;
         let graphics_failed = opts.graphics_failed;
+        let mut missing_key = opts.missing_key;
         let first_frame = opts.first_frame;
         let mut frame_shown = false;
         let mut said_why = false;
         let mut vulkan_reported = false;
+        let mut ended = false;
         move || {
             let Some(game) = weak.upgrade() else { return };
             if let Some(nuzlocke) = game.nuzlocke.borrow_mut().as_mut() {
@@ -2146,6 +2155,9 @@ pub fn launch(
                 }
             }
             let ui = game.primary();
+            if ended && game.smoke.is_none() {
+                return;
+            }
             let (inputs, states): (Vec<_>, Vec<_>) = {
                 let mut pads = gamepads.borrow_mut();
                 pads.poll();
@@ -2379,7 +2391,16 @@ pub fn launch(
                     launched.elapsed() < RESUME_GRACE,
                     ended_code,
                 );
+                if matches!(event, SessionEvent::Ended { .. }) {
+                    ended = true;
+                    game.capture_mouse(false);
+                }
                 handle_event(ui, event, &game.finish, &started);
+                if ended && !closing.get() && crate::cemu::missing_key(&ui.get_failure()) {
+                    if let Some(check) = missing_key.take() {
+                        check(ui);
+                    }
+                }
                 if let (true, Some(failed)) = (died_early, &graphics_failed) {
                     failed(GraphicsFailure::Unconfirmed);
                     (game.finish)();
@@ -2388,7 +2409,7 @@ pub fn launch(
                     if let Err(e) = crate::saves::set_aside_auto_state(&states_dir) {
                         tracing::warn!("setting aside the automatic save: {e}");
                     }
-                    ui.set_status(
+                    ui.set_resume_advice(
                         tr!("The game couldn't continue from where you left off, so that automatic save was set aside. Start the game again to play from the beginning or from a save slot.").into(),
                     );
                 }
@@ -2758,22 +2779,19 @@ fn handle_event(
             ui.set_status(unpacking_text(percent).into());
         }
         SessionEvent::Runner(RunnerMsg::Exited { error: Some(error) }) => {
-            ui.set_status(error.into());
+            ui.set_failure(error.into());
         }
         SessionEvent::Runner(_) => {}
-        SessionEvent::Ended { code: Some(0), .. } => finish(),
+        SessionEvent::Ended { code: Some(0), .. } if ui.get_failure().is_empty() => finish(),
         SessionEvent::Ended { code, log_tail } => {
             let code = code.map_or(tr!("a signal"), |c| tr!("code {}", c));
-            let log = log_tail
-                .iter()
-                .rev()
-                .take(8)
-                .rev()
-                .cloned()
-                .collect::<Vec<_>>()
-                .join("\n");
             let stopped = tr!("The emulator stopped ({code}).", code);
-            ui.set_status(format!("{stopped}\n{log}").into());
+            if ui.get_failure().is_empty() {
+                ui.set_failure(stopped.clone().into());
+                ui.set_diagnostics(log_tail.join("\n").into());
+            } else {
+                ui.set_diagnostics(format!("{stopped}\n\n{}", log_tail.join("\n")).into());
+            }
         }
     }
 }
@@ -2869,6 +2887,47 @@ mod tests {
         assert!((layout.free_right - 0.0).abs() < 0.001);
         assert!((layout.side_panel.width - 0.0).abs() < 0.001);
         assert!((layout.side_panel.x - 960.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn shutdown_keeps_the_load_error_and_the_entire_log_tail() {
+        struct Display;
+        impl slint::platform::Platform for Display {
+            fn create_window_adapter(
+                &self,
+            ) -> Result<Rc<dyn slint::platform::WindowAdapter>, slint::PlatformError> {
+                Ok(
+                    slint::platform::software_renderer::MinimalSoftwareWindow::new(
+                        Default::default(),
+                    ),
+                )
+            }
+        }
+        slint::platform::set_platform(Box::new(Display)).unwrap();
+        let ui = GameWindow::new().unwrap();
+        let started = RefCell::new(None);
+        let finish: Rc<dyn Fn()> = Rc::new(|| panic!("dismissed the error"));
+        handle_event(
+            &ui,
+            SessionEvent::Runner(RunnerMsg::Exited {
+                error: Some("Missing disc key".into()),
+            }),
+            &finish,
+            &started,
+        );
+        let log_tail: Vec<_> = (0..40).map(|i| format!("line {i}")).collect();
+        let log = log_tail.join("\n");
+        handle_event(
+            &ui,
+            SessionEvent::Ended {
+                code: None,
+                log_tail,
+            },
+            &finish,
+            &started,
+        );
+        assert_eq!(ui.get_failure(), "Missing disc key");
+        assert!(ui.get_diagnostics().ends_with(&log));
     }
 
     #[test]

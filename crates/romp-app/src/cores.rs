@@ -310,6 +310,7 @@ static CORES: &[(&[&str], CoreInfo)] = &[
     (&["3ds", "new-nintendo-3ds"], AZAHAR),
     (&["ps2"], PS2),
     (&["psvita"], VITA3K),
+    (&["wiiu"], core("cemu", "Cemu", "cemu_libretro", true)),
     (
         &["ngc", "wii"],
         core("dolphin", "Dolphin", "dolphin_libretro", true),
@@ -375,7 +376,7 @@ pub fn is_default_core(slug: &str, core_id: &str) -> bool {
     core_for_platform(slug).is_some_and(|core| core.id == core_id)
 }
 
-const NINTENDO: [&str; 14] = [
+const NINTENDO: [&str; 15] = [
     "nes",
     "famicom",
     "fds",
@@ -390,6 +391,7 @@ const NINTENDO: [&str; 14] = [
     "3ds",
     "new-nintendo-3ds",
     "virtualboy",
+    "wiiu",
 ];
 
 /// FAKE-08 offers save states, but upstream turned off saving the cart's Lua state, so one
@@ -404,7 +406,7 @@ pub fn refuses_file(core_id: &str, rom: &std::path::Path) -> bool {
 }
 
 pub fn saves_states(core_id: &str) -> bool {
-    core_id != FAKE08.id && core_id != VITA3K.id
+    core_id != FAKE08.id && core_id != VITA3K.id && core_id != "cemu"
 }
 
 pub fn resumes_reliably(core_id: &str) -> bool {
@@ -447,7 +449,7 @@ const fn vulkan_core(
 
 // These draw through Vulkan where this computer has a working Vulkan device, which on
 // macOS is the bundled MoltenVK.
-const VULKAN_CORES: [VulkanCore; 9] = [
+const VULKAN_CORES: [VulkanCore; 10] = [
     VulkanCore {
         needs_surface: true,
         ..vulkan_core("dolphin", &[])
@@ -467,6 +469,7 @@ const VULKAN_CORES: [VulkanCore; 9] = [
     // Its OpenGL renderer needs 4.3, which macOS doesn't have.
     vulkan_core("azahar", &[("citra_graphics_api", "Vulkan")]),
     vulkan_core("vita3k", &[]),
+    vulkan_core("cemu", &[("cemu_gpu_api", "Vulkan")]),
 ];
 
 fn vulkan_options(core_id: &str) -> Option<&'static [(&'static str, &'static str)]> {
@@ -490,7 +493,9 @@ pub fn vulkan_available(core_id: &str) -> bool {
 
 /// Whether the core can also draw through OpenGL here, which leaves the player a choice.
 pub fn has_graphics_choice(core_id: &str) -> bool {
-    core_id != ARMSX2.id && vulkan_available(core_id)
+    core_id != ARMSX2.id
+        && !(cfg!(target_os = "macos") && core_id == "cemu")
+        && vulkan_available(core_id)
 }
 
 pub fn download_base(core: &CoreInfo) -> &'static str {
@@ -609,6 +614,17 @@ pub fn default_options(core_id: &str, vulkan: bool) -> Vec<(String, String)> {
             ("melonds_screen_gap", "0"),
             ("melonds_hybrid_ratio", "2"),
             ("melonds_hybrid_small_screen", "one"),
+        ],
+        // Cemu composites both screens and maps pointer input to the GamePad itself.
+        "cemu" => &[
+            ("cemu_gpu_api", "OpenGL"),
+            ("cemu_number_of_screen_layouts", "5"),
+            ("cemu_screen_layout1", "Default Screen"),
+            ("cemu_screen_layout2", "GamePad Screen"),
+            ("cemu_screen_layout3", "Side by Side"),
+            ("cemu_screen_layout4", "Top Bottom"),
+            ("cemu_screen_layout5", "Picture in Picture"),
+            ("cemu_next_screen_layout_button", "Select + R3"),
         ],
         // One window: the top screen large on the left, the touch screen small at the bottom
         // right, like the DS hybrid layout. Its user folder goes in the game's save folder, the
@@ -988,6 +1004,23 @@ mod tests {
         );
         assert!(installs_systems("dosbox_pure") && !installs_systems("snes9x"));
         assert_eq!(for_installing("snes9x", Vec::new()), Vec::new());
+    }
+
+    #[test]
+    fn wii_u_uses_cemu_with_its_own_screens_and_in_game_saves() {
+        let c = core_for_platform("wiiu").unwrap();
+        assert_eq!((c.id, c.lib, c.jit), ("cemu", "cemu_libretro", true));
+        assert!(is_nintendo("wiiu"));
+        assert!(!saves_states(c.id));
+        assert_eq!(screen_layout(c.id), ScreenLayout::Single);
+        let vulkan = vulkan_available(c.id);
+        let options = default_options(c.id, vulkan);
+        let api = if vulkan { "Vulkan" } else { "OpenGL" };
+        assert!(options.contains(&("cemu_gpu_api".into(), api.into())));
+        assert_eq!(
+            has_graphics_choice(c.id),
+            vulkan && !cfg!(target_os = "macos")
+        );
     }
 
     #[test]

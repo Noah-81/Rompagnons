@@ -1,3 +1,5 @@
+mod presenter;
+
 use anyhow::Context as _;
 use ash::vk;
 use parking_lot::lock_api::RawMutex as _;
@@ -6,6 +8,7 @@ use romp_libretro::{HwContextProvider, RETRO_HW_CONTEXT_VULKAN};
 use std::cell::{Cell, OnceCell, RefCell};
 use std::ffi::{c_char, c_uint, c_void, CStr};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const RETRO_HW_RENDER_INTERFACE_VULKAN: c_uint = 0;
@@ -99,6 +102,44 @@ struct Readback {
     coherent: bool,
 }
 
+/// Owns the staging allocation until the fence signals and the CPU finishes reading.
+struct SubmittedFrame {
+    device: Arc<ash::Device>,
+    fence: vk::Fence,
+    readback: Readback,
+    format: vk::Format,
+    size: u64,
+    gpu_started: Instant,
+}
+
+impl SubmittedFrame {
+    fn wait(&self) -> anyhow::Result<Duration> {
+        unsafe {
+            self.device
+                .wait_for_fences(&[self.fence], true, u64::MAX)
+                .context("vkWaitForFences")?;
+            self.device
+                .reset_fences(&[self.fence])
+                .context("vkResetFences")?;
+            if !self.readback.coherent {
+                let range = vk::MappedMemoryRange::default()
+                    .memory(self.readback.memory)
+                    .size(vk::WHOLE_SIZE);
+                self.device
+                    .invalidate_mapped_memory_ranges(&[range])
+                    .context("vkInvalidateMappedMemoryRanges")?;
+            }
+        }
+        Ok(self.gpu_started.elapsed())
+    }
+
+    fn pixels(&self) -> Vec<u8> {
+        // SAFETY: wait completed and the owned mapping holds at least size bytes.
+        let raw = unsafe { std::slice::from_raw_parts(self.readback.mapped, self.size as usize) };
+        to_bgra(self.format, raw).expect("format checked before submission")
+    }
+}
+
 /// Cached memory makes CPU reads fast, including DEVICE_LOCAL memory on integrated GPUs.
 fn readback_memory(types: &[vk::MemoryPropertyFlags], allowed: u32) -> Option<(u32, bool)> {
     use vk::MemoryPropertyFlags as F;
@@ -158,7 +199,7 @@ fn preferred_gpu(devices: &[(vk::PhysicalDeviceType, bool)]) -> Option<usize> {
 }
 
 struct DeviceState {
-    device: ash::Device,
+    device: Arc<ash::Device>,
     gpu: vk::PhysicalDevice,
     queue: vk::Queue,
     queue_family: u32,
@@ -170,6 +211,7 @@ struct DeviceState {
 }
 
 pub struct HwVulkanContext {
+    presenter: RefCell<Option<presenter::Presenter>>,
     _entry: ash::Entry,
     instance: ash::Instance,
     surface: vk::SurfaceKHR,
@@ -249,6 +291,20 @@ pub fn probe() -> Probe {
 }
 
 impl HwVulkanContext {
+    fn copy_failed(&self, e: anyhow::Error) {
+        let failed = self.failed_copies.get() + 1;
+        self.failed_copies.set(failed);
+        if failed == 1 {
+            tracing::warn!("Vulkan readback: {e:#}");
+        }
+        if is_device_lost(&e) {
+            self.log_fault();
+        }
+        if failed >= FAILED_COPIES || is_device_lost(&e) {
+            self.fail(format!("copying the frame out: {e:#}"));
+        }
+    }
+
     pub fn create(library: &Path) -> anyhow::Result<Self> {
         // SAFETY: loading the Vulkan library runs its initializers, as any Vulkan frontend does.
         let entry = unsafe { ash::Entry::load_from(library) }
@@ -321,6 +377,7 @@ impl HwVulkanContext {
             );
         }
         Ok(Self {
+            presenter: RefCell::new(None),
             _entry: entry,
             instance,
             surface,
@@ -471,7 +528,7 @@ impl HwVulkanContext {
         }?[0];
         let fence = unsafe { device.create_fence(&vk::FenceCreateInfo::default(), None) }?;
         Ok(DeviceState {
-            device,
+            device: Arc::new(device),
             gpu: context.gpu,
             queue: context.queue,
             queue_family: context.queue_family_index,
@@ -506,10 +563,10 @@ impl HwVulkanContext {
         }
     }
 
-    fn readback_buffer(&self, state: &mut DeviceState, size: u64) -> anyhow::Result<*const u8> {
+    fn readback_buffer(&self, state: &mut DeviceState, size: u64) -> anyhow::Result<()> {
         if let Some(readback) = &state.readback {
             if readback.size >= size {
-                return Ok(readback.mapped);
+                return Ok(());
             }
         }
         if let Some(old) = state.readback.take() {
@@ -565,10 +622,10 @@ impl HwVulkanContext {
             mapped,
             coherent,
         });
-        Ok(mapped)
+        Ok(())
     }
 
-    fn copy_out(&self, image: Image, width: u32, height: u32) -> anyhow::Result<Vec<u8>> {
+    fn submit(&self, image: Image, width: u32, height: u32) -> anyhow::Result<SubmittedFrame> {
         let mut pending = self.pending.lock();
         let mut guard = self.state.borrow_mut();
         let state = guard
@@ -582,8 +639,7 @@ impl HwVulkanContext {
         let bpp = bytes_per_pixel(image.format)
             .ok_or_else(|| anyhow::anyhow!("unsupported scanout format {:?}", image.format))?;
         let size = u64::from(width) * u64::from(height) * bpp;
-        let mapped = self
-            .readback_buffer(state, size)
+        self.readback_buffer(state, size)
             .context("allocating the frame readback buffer")?;
         let buffer = state.readback.as_ref().expect("readback buffer").buffer;
         let device = &state.device;
@@ -683,28 +739,24 @@ impl HwVulkanContext {
         // SAFETY: locked just above on this thread.
         unsafe { self.queue_lock.unlock(guard) };
         submitted.context("vkQueueSubmit")?;
-        unsafe {
-            device
-                .wait_for_fences(&[state.fence], true, u64::MAX)
-                .context("vkWaitForFences")?;
-            device
-                .reset_fences(&[state.fence])
-                .context("vkResetFences")?;
-        }
-        let readback = state.readback.as_ref().expect("readback buffer");
-        if !readback.coherent {
-            let range = vk::MappedMemoryRange::default()
-                .memory(readback.memory)
-                .size(vk::WHOLE_SIZE);
-            unsafe { device.invalidate_mapped_memory_ranges(&[range]) }
-                .context("vkInvalidateMappedMemoryRanges")?;
-        }
-        let gpu_time = gpu_started.elapsed();
+        Ok(SubmittedFrame {
+            device: state.device.clone(),
+            fence: state.fence,
+            readback: state.readback.take().expect("submitted buffer"),
+            format: image.format,
+            size,
+            gpu_started,
+        })
+    }
+
+    fn copy_out(&self, image: Image, width: u32, height: u32) -> anyhow::Result<Vec<u8>> {
+        let frame = self.submit(image, width, height)?;
+        let gpu_time = frame.wait()?;
         let cpu_started = Instant::now();
-        // SAFETY: the mapping holds at least `size` bytes and the fence says the copy finished.
-        let raw = unsafe { std::slice::from_raw_parts(mapped, size as usize) };
-        let pixels = to_bgra(image.format, raw)
-            .ok_or_else(|| anyhow::anyhow!("unsupported scanout format"))?;
+        let pixels = frame.pixels();
+        let mut guard = self.state.borrow_mut();
+        let state = guard.as_mut().expect("submitted device");
+        state.readback = Some(frame.readback);
         state.readback_timing = Some((gpu_time, cpu_started.elapsed()));
         Ok(pixels)
     }
@@ -963,6 +1015,7 @@ impl HwContextProvider for HwVulkanContext {
     fn make_current(&self) {}
 
     fn readback_bgra(&self, width: u32, height: u32) -> Vec<u8> {
+        self.flush_presenter();
         if let Some(state) = self.state.borrow_mut().as_mut() {
             state.readback_timing = None;
         }
@@ -976,17 +1029,7 @@ impl HwContextProvider for HwVulkanContext {
                 pixels
             }
             Err(e) => {
-                let failed = self.failed_copies.get() + 1;
-                self.failed_copies.set(failed);
-                if failed == 1 {
-                    tracing::warn!("Vulkan readback: {e:#}");
-                }
-                if is_device_lost(&e) {
-                    self.log_fault();
-                }
-                if failed >= FAILED_COPIES || is_device_lost(&e) {
-                    self.fail(format!("copying the frame out: {e:#}"));
-                }
+                self.copy_failed(e);
                 vec![0; width as usize * height as usize * 4]
             }
         }
@@ -1421,6 +1464,68 @@ mod tests {
             pixels.chunks(4).all(|p| p == [0, 0, 255, 255]),
             "{pixels:?}"
         );
+    }
+
+    #[test]
+    fn async_frames_publish_in_order_and_drain_on_stop() {
+        use romp_proto::frame::{FrameReader, FrameWriter};
+        let Some((_guard, ctx)) = prepared() else {
+            eprintln!("no Vulkan device, skipping");
+            return;
+        };
+        let name = format!("/romp-vk-{}", std::process::id());
+        let reader = FrameReader::create(&name).unwrap();
+        let writer = Arc::new(Mutex::new(FrameWriter::open(&name).unwrap()));
+        let red = cleared_image(&ctx, [1.0, 0.0, 0.0, 1.0]);
+        let blue = cleared_image(&ctx, [0.0, 0.0, 1.0, 1.0]);
+        let present = |image, width| {
+            ctx.pending.lock().image = Some(Image {
+                image,
+                format: vk::Format::R8G8B8A8_UNORM,
+                layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            });
+            assert!(ctx.present(width, 2, width as f32 / 2.0));
+            ctx.wait_for_image();
+            assert_eq!(ctx.failure(), None);
+        };
+        // The core can start its next run even while the writer is occupied.
+        let hold = writer.lock();
+        ctx.start_presenter(writer.clone());
+        present(red, 1);
+        let mut pixels = Vec::new();
+        assert!(reader.read_into(0, &mut pixels).is_none());
+        drop(hold);
+
+        // A paused core never submits a second frame to trigger publication.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let first = loop {
+            if let Some(frame) = reader.read_into(0, &mut pixels) {
+                break frame;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        assert_eq!((first.seq, first.width, first.aspect), (1, 1, 0.5));
+        assert_eq!(pixels, [255, 0, 0, 255].repeat(2));
+
+        // Grow both slots, then reuse one with a smaller extent.
+        present(blue, 4);
+        ctx.flush_presenter();
+        let second = reader.read_into(first.seq, &mut pixels).unwrap();
+        assert_eq!((second.seq, second.width), (2, 4));
+        assert_eq!(pixels, [0, 0, 255, 255].repeat(8));
+        present(red, 4);
+        present(blue, 2);
+        assert!(ctx.take_readback_timing().is_some());
+        ctx.stop_presenter();
+        let last = reader.read_into(first.seq, &mut pixels).unwrap();
+        assert_eq!(
+            (last.seq, last.width, last.height, last.aspect),
+            (4, 2, 2, 1.0)
+        );
+        assert_eq!(pixels, [0, 0, 255, 255].repeat(4));
+        assert!(!ctx.present(2, 2, 1.0));
+        assert_eq!(ctx.readback_bgra(2, 2), [255, 0, 0, 255].repeat(4));
     }
 
     #[test]

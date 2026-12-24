@@ -867,7 +867,7 @@ impl Controller {
             return;
         }
         // The end of a sync is also what a pending OpenGL retry could have been waiting for.
-        self.retry_without_vulkan();
+        self.retry_after_close();
     }
 
     /// Whether Rompagnons may quit now; otherwise it waits for the saves syncing, saying so.
@@ -894,7 +894,7 @@ impl Controller {
         if let Some(detail) = self.current_game().filter(|d| d.id == id) {
             self.show_save_slots(&detail);
         }
-        self.retry_without_vulkan();
+        self.retry_after_close();
     }
 
     pub(super) fn sync_pending(&self) {

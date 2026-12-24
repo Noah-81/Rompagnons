@@ -69,7 +69,7 @@ pub fn open_rom(
                 bytes,
             });
         }
-        if let Some(disc) = detect_disc_image_kind(rom_path, ext_str)? {
+        if let Some(disc) = detect_disc_image_kind(rom_path, ext_str, valid_extensions)? {
             return extract_disc_image_archive(
                 rom_path, ext_str, session_id, disc_cache, disc, unpacking,
             );
@@ -322,18 +322,23 @@ enum DiscImageKind {
     Cue(String),
     Gdi(String),
     Chd(String),
-    Iso(String),
+    Image(String),
 }
 
-fn detect_disc_image_kind(archive_path: &Path, ext: &str) -> Result<Option<DiscImageKind>> {
+fn detect_disc_image_kind(
+    archive_path: &Path,
+    ext: &str,
+    valid: &str,
+) -> Result<Option<DiscImageKind>> {
+    let wii_u = core_accepts_extension(valid, "wua") || core_accepts_extension(valid, "rpx");
     match ext {
-        "zip" => detect_disc_image_in_zip(archive_path),
-        "7z" => detect_disc_image_in_7z(archive_path),
+        "zip" => detect_disc_image_in_zip(archive_path, wii_u),
+        "7z" => detect_disc_image_in_7z(archive_path, wii_u),
         _ => Ok(None),
     }
 }
 
-fn detect_disc_image_in_zip(archive_path: &Path) -> Result<Option<DiscImageKind>> {
+fn detect_disc_image_in_zip(archive_path: &Path, wii_u: bool) -> Result<Option<DiscImageKind>> {
     let f = std::fs::File::open(archive_path)
         .with_context(|| format!("open archive {}", archive_path.display()))?;
     let mut archive =
@@ -347,7 +352,7 @@ fn detect_disc_image_in_zip(archive_path: &Path) -> Result<Option<DiscImageKind>
         if entry.is_dir() {
             continue;
         }
-        record_disc_entry(&entry.name()?, &mut index_kind, &mut data_kind);
+        record_disc_entry(&entry.name()?, wii_u, &mut index_kind, &mut data_kind);
     }
     Ok(index_kind.or(data_kind))
 }
@@ -378,10 +383,10 @@ fn disc_only_zip(archive_path: &Path) -> Result<Option<DiscImageKind>> {
             return Ok(None);
         }
     }
-    detect_disc_image_in_zip(archive_path)
+    detect_disc_image_in_zip(archive_path, false)
 }
 
-fn detect_disc_image_in_7z(archive_path: &Path) -> Result<Option<DiscImageKind>> {
+fn detect_disc_image_in_7z(archive_path: &Path, wii_u: bool) -> Result<Option<DiscImageKind>> {
     let reader = sevenz_rust2::ArchiveReader::open(archive_path, sevenz_rust2::Password::empty())
         .with_context(|| format!("read 7z {}", archive_path.display()))?;
     let mut index_kind: Option<DiscImageKind> = None;
@@ -390,13 +395,14 @@ fn detect_disc_image_in_7z(archive_path: &Path) -> Result<Option<DiscImageKind>>
         if entry.is_directory() {
             continue;
         }
-        record_disc_entry(entry.name(), &mut index_kind, &mut data_kind);
+        record_disc_entry(entry.name(), wii_u, &mut index_kind, &mut data_kind);
     }
     Ok(index_kind.or(data_kind))
 }
 
 fn record_disc_entry(
     name: &str,
+    wii_u: bool,
     index_kind: &mut Option<DiscImageKind>,
     data_kind: &mut Option<DiscImageKind>,
 ) {
@@ -407,11 +413,21 @@ fn record_disc_entry(
     else {
         return;
     };
+    // Only Cemu treats a title.tmd or code/*.rpx as the game. A folder
+    // game can itself contain files with disc extensions.
+    if wii_u {
+        if data_kind.is_none()
+            && matches!(ext.as_str(), "iso" | "wua" | "wux" | "wud" | "rpx" | "tmd")
+        {
+            *data_kind = Some(DiscImageKind::Image(name.to_string()));
+        }
+        return;
+    }
     match ext.as_str() {
         "cue" if index_kind.is_none() => *index_kind = Some(DiscImageKind::Cue(name.to_string())),
         "gdi" if index_kind.is_none() => *index_kind = Some(DiscImageKind::Gdi(name.to_string())),
         "chd" if data_kind.is_none() => *data_kind = Some(DiscImageKind::Chd(name.to_string())),
-        "iso" if data_kind.is_none() => *data_kind = Some(DiscImageKind::Iso(name.to_string())),
+        "iso" if data_kind.is_none() => *data_kind = Some(DiscImageKind::Image(name.to_string())),
         _ => {}
     }
 }
@@ -431,17 +447,14 @@ fn extract_disc_image_archive(
         DiscImageKind::Cue(n)
         | DiscImageKind::Gdi(n)
         | DiscImageKind::Chd(n)
-        | DiscImageKind::Iso(n) => n.clone(),
+        | DiscImageKind::Image(n) => n.clone(),
     };
-    let primary_basename = Path::new(&primary_entry_name)
-        .file_name()
-        .ok_or_else(|| anyhow!("invalid entry name in archive: {primary_entry_name}"))?
-        .to_owned();
-    let primary_out_path = base.join(&primary_basename);
+    let primary = disc_path(&primary_entry_name, &primary_entry_name)?;
+    let primary_out_path = base.join(primary);
 
     let marker = match disc_cache {
         Some(_) => {
-            let marker = UnpackedMarker::of(archive_path, &primary_basename.to_string_lossy())?;
+            let marker = UnpackedMarker::of(archive_path, &primary.to_string_lossy())?;
             if UnpackedMarker::read(&base).as_ref() == Some(&marker) && primary_out_path.is_file() {
                 info!(archive = %archive_path.display(), "reusing the disc unpacked before");
                 let canon = dunce::canonicalize(&primary_out_path).unwrap_or(primary_out_path);
@@ -477,7 +490,31 @@ fn extract_disc_image_archive(
             let refs = parse_gdi_referenced_files(&gdi_bytes);
             rename_data_files_to_index_refs(&base, &extracted, &refs, &primary_entry_name)?
         }
-        DiscImageKind::Chd(_) | DiscImageKind::Iso(_) => 0,
+        DiscImageKind::Image(_)
+            if primary.extension().is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("wud") || ext.eq_ignore_ascii_case("wux")
+            }) =>
+        {
+            let expected = primary_out_path.with_extension("key");
+            if !expected.exists() {
+                let key = extracted
+                    .iter()
+                    .map(|(_, path)| path)
+                    .filter(|path| {
+                        path.extension()
+                            .is_some_and(|e| e.eq_ignore_ascii_case("key"))
+                    })
+                    .min_by_key(|path| {
+                        path.file_name()
+                            .is_some_and(|name| name.eq_ignore_ascii_case("game.key"))
+                    });
+                if let Some(key) = key {
+                    std::fs::rename(key, expected)?;
+                }
+            }
+            0
+        }
+        DiscImageKind::Chd(_) | DiscImageKind::Image(_) => 0,
     };
 
     info!(
@@ -610,11 +647,10 @@ fn extract_disc_entries_single_pass(
                 if !is_disc_relevant_entry(&name, primary_entry) {
                     continue;
                 }
-                let basename = Path::new(&name)
-                    .file_name()
-                    .ok_or_else(|| anyhow!("invalid entry name: {name}"))?
-                    .to_owned();
-                let out_path = base.join(&basename);
+                let out_path = base.join(disc_path(&name, primary_entry)?);
+                if let Some(parent) = out_path.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
                 let mut out = std::fs::File::create(&out_path)
                     .with_context(|| format!("create {}", out_path.display()))?;
                 copy_counted(&mut entry, &mut out, &mut done, total, unpacking)
@@ -636,17 +672,14 @@ fn extract_disc_entries_single_pass(
             reader
                 .for_each_entries(|entry, r| {
                     let name = entry.name().to_string();
-                    if !is_disc_relevant_entry(&name, primary_entry) {
+                    if entry.is_directory() || !is_disc_relevant_entry(&name, primary_entry) {
                         std::io::copy(r, &mut std::io::sink())?;
                         return Ok(true);
                     }
-                    let basename = Path::new(&name)
-                        .file_name()
-                        .ok_or_else(|| {
-                            std::io::Error::other(format!("invalid entry name: {name}"))
-                        })?
-                        .to_owned();
-                    let out_path = base.join(&basename);
+                    let out_path = base.join(disc_path(&name, primary_entry)?);
+                    if let Some(parent) = out_path.parent() {
+                        std::fs::create_dir_all(parent)?;
+                    }
                     let mut out = std::fs::File::create(&out_path).map_err(|e| {
                         std::io::Error::other(format!("create {}: {e}", out_path.display()))
                     })?;
@@ -685,9 +718,49 @@ fn copy_counted(
     }
 }
 
+fn wii_u_folder(primary: &str) -> bool {
+    Path::new(primary)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("rpx") || ext.eq_ignore_ascii_case("tmd"))
+}
+
+// Cemu needs the original code/content/meta hierarchy and the files beside title.tmd.
+// Reject absolute paths, parent components and Windows drive prefixes on every host.
+fn disc_path<'a>(name: &'a str, primary: &str) -> std::io::Result<&'a Path> {
+    let path = Path::new(name);
+    let invalid = || std::io::Error::other(format!("invalid disc entry: {name}"));
+    if wii_u_folder(primary) {
+        if name.contains(['\\', ':']) || name.split('/').any(|p| matches!(p, "" | "." | "..")) {
+            return Err(invalid());
+        }
+        Ok(path)
+    } else {
+        Ok(Path::new(path.file_name().ok_or_else(invalid)?))
+    }
+}
+
 fn is_disc_relevant_entry(entry_name: &str, primary_entry: &str) -> bool {
+    if wii_u_folder(primary_entry) {
+        return true;
+    }
     if entry_name == primary_entry {
         return true;
+    }
+    let primary = Path::new(primary_entry);
+    if primary.extension().is_some_and(|ext| {
+        ["wua", "wux", "wud"]
+            .iter()
+            .any(|e| ext.eq_ignore_ascii_case(e))
+    }) {
+        let entry = Path::new(entry_name);
+        return entry.parent() == primary.parent()
+            && entry.file_name().is_some_and(|file| {
+                file.eq_ignore_ascii_case("game.key")
+                    || primary
+                        .with_extension("key")
+                        .file_name()
+                        .is_some_and(|name| file.eq_ignore_ascii_case(name))
+            });
     }
     let ext = Path::new(entry_name)
         .extension()
@@ -967,6 +1040,118 @@ mod tests {
         zip.finish().unwrap();
     }
 
+    #[test]
+    fn a_generic_key_is_named_after_the_extracted_disc() {
+        let tmp = tempfile::tempdir().unwrap();
+        let zip = tmp.path().join("game.zip");
+        let cache = tmp.path().join("cache");
+        zip_of(
+            &zip,
+            &[
+                ("folder/Test.wux", b"disc"),
+                ("folder/game.key", b"key"),
+                ("other/Test.key", b"wrong"),
+            ],
+        );
+        let game = open_rom(
+            &zip,
+            "test",
+            Some(&cache),
+            true,
+            "wua|wux|wud",
+            false,
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read(game.effective_path.with_extension("key")).unwrap(),
+            b"key"
+        );
+    }
+
+    #[test]
+    fn wii_u_disc_keys_stay_in_their_own_folder() {
+        let disc = "Europe/Racer.wux";
+        assert!(is_disc_relevant_entry("Europe/game.key", disc));
+        assert!(is_disc_relevant_entry("Europe/Racer.KEY", disc));
+        assert!(!is_disc_relevant_entry("USA/game.key", disc));
+        assert!(!is_disc_relevant_entry("Europe/other.key", disc));
+    }
+
+    #[test]
+    fn wii_u_images_stream_to_disk_with_their_key_and_reuse_the_cache() {
+        for ext in ["wux", "WUD", "wua"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let zip = tmp.path().join("game.zip");
+            let cache = tmp.path().join("cache");
+            zip_of(
+                &zip,
+                &[
+                    (&format!("folder/game.{ext}"), b"disc"),
+                    ("folder/game.key", b"key"),
+                    ("other.key", b"ignored"),
+                ],
+            );
+            let mut progress = Vec::new();
+            for _ in 0..2 {
+                let game = open_rom(
+                    &zip,
+                    "test",
+                    Some(&cache),
+                    true,
+                    "wua|wux|wud",
+                    false,
+                    &mut |p| progress.push(p),
+                )
+                .unwrap();
+                assert!(game.bytes.is_none());
+                assert_eq!(std::fs::read(game.effective_path).unwrap(), b"disc");
+                assert_eq!(std::fs::read(cache.join("game.key")).unwrap(), b"key");
+                assert!(!cache.join("other.key").exists());
+            }
+            assert_eq!(progress.iter().filter(|&&p| p == 0).count(), 1);
+            assert_eq!(progress.last(), Some(&100));
+        }
+    }
+
+    #[test]
+    fn a_wii_u_folder_keeps_its_content_beside_code() {
+        let tmp = tempfile::tempdir().unwrap();
+        let zip = tmp.path().join("game.zip");
+        let cache = tmp.path().join("cache");
+        zip_of(
+            &zip,
+            &[
+                ("game/code/game.rpx", b"code"),
+                ("game/content/files/data", b"data"),
+            ],
+        );
+        let game = open_rom(
+            &zip,
+            "test",
+            Some(&cache),
+            true,
+            "rpx|tmd",
+            false,
+            &mut |_| {},
+        )
+        .unwrap();
+        assert!(game.effective_path.ends_with("game/code/game.rpx"));
+        assert_eq!(
+            std::fs::read(cache.join("game/content/files/data")).unwrap(),
+            b"data"
+        );
+        for bad in [
+            "../escape",
+            "a/../../escape",
+            "/absolute",
+            "C:/other",
+            "a\\..\\escape",
+        ] {
+            assert!(disc_path(bad, "title.tmd").is_err());
+        }
+    }
+
     fn cart(exefs_name: &[u8], flags7: u8) -> Vec<u8> {
         let mut b = vec![0u8; 0x4400];
         b[0x100..0x104].copy_from_slice(b"NCSD");
@@ -983,7 +1168,10 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let archive = tmp.path().join("Game.zip");
         zip_of(&archive, &[("Game.3ds", game), ("readme.txt", b"hi")]);
-        let session = format!("test-3ds-{}", game[0x4200]);
+        let session = format!(
+            "test-3ds-{}",
+            tmp.path().file_name().unwrap().to_string_lossy()
+        );
         let rom = open_rom(
             &archive,
             &session,

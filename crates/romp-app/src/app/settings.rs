@@ -1186,7 +1186,7 @@ impl Controller {
                 .find(|c| c.id == core_id)
                 .map_or(core_id, |c| c.name);
             Fallback::Trying(name.to_string())
-        } else if self.graphics_retry.get().is_some() {
+        } else if self.game_retry.get().is_some() {
             Fallback::RetryWaiting
         } else {
             Fallback::None
