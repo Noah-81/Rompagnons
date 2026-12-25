@@ -5,7 +5,8 @@ use std::path::{Path, PathBuf};
 /// emulators' folder also holds the BIOS from RomM, so only the cache inside it is opened, and
 /// Mupen64Plus-Next writes its game settings to its folder at every start, and Vita3K its
 /// installed system software, shader cache and settings.
-const SYSTEM_CACHE_DIRS: [(&str, &str); 5] = [
+const SYSTEM_CACHE_DIRS: [(&str, &str); 6] = [
+    ("cemu", "Cemu"),
     ("vita3k", "vita3k"),
     ("swanstation", "swanstation"),
     ("armsx2", "pcsx2/cache"),
@@ -213,15 +214,37 @@ fn kept_disc_rule(p: &SandboxParams<'_>) -> String {
 #[cfg(target_os = "macos")]
 fn tightened_file_read(p: &SandboxParams<'_>) -> String {
     let parent = |path: &Path| sbpl_string(path.parent().unwrap_or(path));
+    // A loose Wii U executable lives in code/ beside content/ and meta/.
+    let rom_dir = p.rom_path.parent().unwrap_or(p.rom_path);
+    let cemu = p.core_path.file_stem() == Some("cemu_libretro".as_ref());
+    let siblings = if cemu
+        && p.rom_path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("rpx"))
+        && rom_dir
+            .file_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case("code"))
+    {
+        let root = rom_dir.parent().unwrap_or(rom_dir);
+        format!(
+            "(subpath {}) (subpath {})",
+            sbpl_string(&root.join("content")),
+            sbpl_string(&root.join("meta"))
+        )
+    } else {
+        String::new()
+    };
     let home = p.home_dir;
     format!(
         r#"(allow file-read*
   (literal {rom})
   (subpath {rom_dir})
+  {siblings}
   (literal {core})
   (subpath {core_dir})
   (subpath {system})
   {vulkan}
+  {usb}
   (subpath {save})
 {disc_cache}  (subpath "/System")
   (subpath "/usr/lib")
@@ -247,10 +270,18 @@ fn tightened_file_read(p: &SandboxParams<'_>) -> String {
   (literal "/dev/autofs_nowait"))
 (allow file-read-metadata)"#,
         rom = sbpl_string(p.rom_path),
-        rom_dir = parent(p.rom_path),
+        rom_dir = sbpl_string(rom_dir),
         core = sbpl_string(p.core_path),
         core_dir = parent(p.core_path),
         system = sbpl_string(p.system_dir),
+        usb = p
+            .vulkan_library
+            .filter(|_| cemu)
+            .map(|lib| format!(
+                "(literal {})",
+                sbpl_string(&lib.with_file_name("libusb-1.0.0.dylib"))
+            ))
+            .unwrap_or_default(),
         vulkan = p
             .vulkan_library
             .map(|l| format!("(literal {})", sbpl_string(l)))
@@ -638,6 +669,20 @@ mod folder_tests {
     }
 
     #[test]
+    #[cfg(target_os = "macos")]
+    fn cemu_can_load_the_bundled_usb_library_outside_applications() {
+        let mut run = run_of("/c/cemu_libretro.dylib");
+        run.vulkan_library = Some(Path::new("/bundle/Frameworks/libMoltenVK.dylib"));
+        run.rom_path = Path::new("/r/game/code/game.rpx");
+        let profile = tightened_file_read(&run);
+        assert!(profile.contains("(literal \"/bundle/Frameworks/libusb-1.0.0.dylib\")"));
+        assert!(!profile.contains("(subpath \"/bundle/Frameworks\")"));
+        assert!(profile.contains("(subpath \"/r/game/content\")"));
+        run.core_path = Path::new("/c/snes9x_libretro.dylib");
+        assert!(!tightened_file_read(&run).contains("libusb"));
+    }
+
+    #[test]
     fn a_run_closes_every_folder_another_core_may_write_to() {
         let closed = closed_system_dirs(&run_of("/c/snes9x/snes9x_libretro.so"));
         for folder in [
@@ -646,15 +691,16 @@ mod folder_tests {
             "Mupen64plus",
             "dosbox_pure",
             "vita3k",
+            "Cemu",
         ] {
             assert!(closed.contains(&Path::new("/s").join(folder)), "{folder}");
         }
-        assert_eq!(closed.len(), 5);
+        assert_eq!(closed.len(), 6);
 
         let ps2 = closed_system_dirs(&run_of("/c/armsx2/armsx2_libretro.dylib"));
         assert!(!ps2.contains(&Path::new("/s").join("pcsx2/cache")));
         assert!(ps2.contains(&Path::new("/s").join("Mupen64plus")));
-        assert_eq!(ps2.len(), 4);
+        assert_eq!(ps2.len(), 5);
     }
 
     #[test]

@@ -92,6 +92,8 @@ pub enum Error {
     ApiVersion { expected: u32, got: u32 },
     #[error("core failed to load game")]
     GameLoad,
+    #[error("{0}")]
+    CoreMessage(String),
     #[error("invalid path: {0}")]
     InvalidPath(String),
 }
@@ -178,6 +180,7 @@ pub trait Frontend {
     fn input_state(&mut self, port: u32, device: u32, index: u32, id: u32) -> i16;
     fn set_pixel_format(&mut self, fmt: PixelFormat) -> bool;
     fn set_geometry(&mut self, _geometry: Geometry) {}
+    fn set_frame_rate(&mut self, _fps: f64) {}
     /// Sets one of a port's two rumble motors, 0 to stop it. Returns whether it can rumble.
     fn set_rumble(&mut self, _port: u32, _motor: Motor, _strength: u16) -> bool {
         false
@@ -333,20 +336,17 @@ impl Core {
             size: info.data.map(<[u8]>::len).unwrap_or(0),
             meta: ptr::null(),
         };
-        let ok = unsafe { (self.syms.load_game)(&g) };
-        if !ok {
-            return Err(Error::GameLoad);
-        }
-        self.game_loaded = true;
-        Ok(())
+        self.load_content(Some(&g))
     }
 
     pub fn load_no_game<F: Frontend>(&mut self, frontend: &mut F) -> Result<(), Error> {
         let _g = FrontendGuard::install(frontend);
-        let ok = unsafe { (self.syms.load_game)(ptr::null()) };
-        if !ok {
-            return Err(Error::GameLoad);
-        }
+        self.load_content(None)
+    }
+
+    fn load_content(&mut self, info: Option<&sys::retro_game_info>) -> Result<(), Error> {
+        let info = info.map_or(ptr::null(), ptr::from_ref);
+        check_load(|| unsafe { (self.syms.load_game)(info) })?;
         self.game_loaded = true;
         Ok(())
     }
@@ -1075,6 +1075,9 @@ unsafe extern "C" fn env_trampoline(cmd: c_uint, data: *mut c_void) -> bool {
                     let text = unsafe { CStr::from_ptr(msg.msg) }
                         .to_string_lossy()
                         .into_owned();
+                    if let Some(messages) = LOAD_MESSAGES.lock().unwrap().as_mut() {
+                        messages.osd = Some(text.clone());
+                    }
                     log!("[core OSD] {text} (frames={})", msg.frames);
                 }
             }
@@ -1166,7 +1169,12 @@ unsafe extern "C" fn env_trampoline(cmd: c_uint, data: *mut c_void) -> bool {
                 return false;
             }
             let info = unsafe { &*(data as *const sys::retro_system_av_info) };
-            with_frontend(|f| f.set_geometry(Geometry::from(&info.geometry)));
+            with_frontend(|f| {
+                f.set_geometry(Geometry::from(&info.geometry));
+                if info.timing.fps.is_finite() && info.timing.fps > 0.0 {
+                    f.set_frame_rate(info.timing.fps);
+                }
+            });
             true
         }
         sys::RETRO_ENVIRONMENT_SET_PIXEL_FORMAT => {
@@ -1395,6 +1403,41 @@ unsafe extern "C" fn env_trampoline(cmd: c_uint, data: *mut c_void) -> bool {
     }
 }
 
+// A runner hosts one core. Its worker threads can log while retro_load_game runs.
+// Keep diagnostics only for that call, even if shutdown later floods stderr.
+#[derive(Default)]
+struct LoadMessages {
+    error: Option<String>,
+    osd: Option<String>,
+}
+
+static LOAD_MESSAGES: std::sync::Mutex<Option<LoadMessages>> = std::sync::Mutex::new(None);
+
+#[no_mangle]
+unsafe extern "C" fn romp_core_error(message: *const c_char) {
+    // SAFETY: c_log.c passes its NUL-terminated formatting buffer for this call.
+    let text = unsafe { CStr::from_ptr(message) }.to_string_lossy();
+    if let Some(messages) = LOAD_MESSAGES.lock().unwrap().as_mut() {
+        if !text.trim().is_empty() {
+            messages.error = Some(text.trim().to_owned());
+        }
+    }
+}
+
+fn check_load(load: impl FnOnce() -> bool) -> Result<(), Error> {
+    *LOAD_MESSAGES.lock().unwrap() = Some(LoadMessages::default());
+    let ok = load();
+    let messages = LOAD_MESSAGES.lock().unwrap().take().unwrap();
+    if ok {
+        return Ok(());
+    }
+    Err(messages
+        .error
+        .or(messages.osd)
+        .filter(|s| !s.trim().is_empty())
+        .map_or(Error::GameLoad, Error::CoreMessage))
+}
+
 extern "C" {
     fn romp_core_log(level: c_uint, fmt: *const c_char, ...);
     static mut romp_core_log_min: u32;
@@ -1493,6 +1536,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn failed_load_reports_the_core_error_only_for_that_attempt() {
+        let osd = || {
+            let mut msg = sys::retro_message {
+                msg: c"Missing BIOS".as_ptr(),
+                frames: 120,
+            };
+            unsafe { env_trampoline(sys::RETRO_ENVIRONMENT_SET_MESSAGE, (&raw mut msg).cast()) };
+            false
+        };
+        assert_eq!(check_load(osd).unwrap_err().to_string(), "Missing BIOS");
+        let failure = check_load(|| {
+            std::thread::spawn(|| unsafe {
+                romp_core_log(3, c"No disc key for %s".as_ptr(), c"Mario Kart".as_ptr());
+            })
+            .join()
+            .unwrap();
+            osd()
+        });
+        assert_eq!(
+            failure.unwrap_err().to_string(),
+            "No disc key for Mario Kart"
+        );
+        assert!(check_load(|| true).is_ok());
+        assert!(matches!(check_load(|| false), Err(Error::GameLoad)));
+    }
+
+    #[test]
     fn a_core_gets_its_folders_from_whichever_thread_asks() {
         set_core_dirs(
             Some(std::path::Path::new("/romp/system")),
@@ -1569,6 +1639,7 @@ mod tests {
     #[derive(Default)]
     struct Recorder {
         geometry: Option<Geometry>,
+        fps: Option<f64>,
         hw_frame: Option<(u32, u32)>,
         rumble: Vec<(u32, Motor, u16)>,
     }
@@ -1589,6 +1660,9 @@ mod tests {
             true
         }
         fn shutdown(&mut self) {}
+        fn set_frame_rate(&mut self, fps: f64) {
+            self.fps = Some(fps);
+        }
         fn set_geometry(&mut self, geometry: Geometry) {
             self.geometry = Some(geometry);
         }
@@ -1797,22 +1871,26 @@ mod tests {
     }
 
     #[test]
-    fn set_system_av_info_forwards_its_geometry() {
+    fn set_system_av_info_forwards_geometry_and_frame_rate_changes() {
         let mut recorder = Recorder::default();
         let mut raw = sys::retro_system_av_info {
             geometry: raw_geometry(4.0 / 3.0),
             ..Default::default()
         };
-        let handled = {
-            let _g = FrontendGuard::install(&mut recorder);
-            unsafe {
-                env_trampoline(
-                    sys::RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO,
-                    &mut raw as *mut _ as *mut c_void,
-                )
-            }
-        };
-        assert!(handled);
+        for fps in [60.0, 30.0, 0.0, f64::NAN, f64::INFINITY] {
+            raw.timing.fps = fps;
+            let handled = {
+                let _g = FrontendGuard::install(&mut recorder);
+                unsafe {
+                    env_trampoline(
+                        sys::RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO,
+                        &mut raw as *mut _ as *mut c_void,
+                    )
+                }
+            };
+            assert!(handled);
+            assert_eq!(recorder.fps, Some(if fps == 60.0 { 60.0 } else { 30.0 }));
+        }
         assert_eq!(recorder.geometry.unwrap().aspect_ratio, 4.0 / 3.0);
     }
 

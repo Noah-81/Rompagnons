@@ -15,7 +15,7 @@ use crate::rpcs3;
 use crate::store::GameDetail;
 use crate::xemu::{self, Xemu};
 use crate::{GameCard, Shot};
-use slint::{Image, Model, ModelRc, SharedString, VecModel};
+use slint::{ComponentHandle, Image, Model, ModelRc, SharedString, VecModel};
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -806,10 +806,9 @@ impl Controller {
         if self.running.borrow().is_none() && !self.preparing.get() {
             // The player starting the game themselves ends the automatic relaunch a failed
             // Vulkan had lined up, but its OpenGL trial still happens, on this very launch.
-            if let Some(trial) = trial_on_player_play(
-                self.graphics_retry.take(),
-                self.current_game().map(|g| g.id),
-            ) {
+            if let Some(trial) =
+                trial_on_player_play(self.game_retry.take(), self.current_game().map(|g| g.id))
+            {
                 self.opengl_trial.set(trial);
             }
             self.graphics_notice.take();
@@ -1635,6 +1634,7 @@ impl Controller {
                 }
             });
         let options = GameOptions {
+            missing_key: (core.id == "cemu").then(|| Self::check_disc_key(&detail, rom.clone())),
             core: core_path,
             rom,
             save_dir,
@@ -1801,6 +1801,41 @@ impl Controller {
         }
     }
 
+    /// Recheck the disc key and Wii U firmware. The player can close this window
+    /// while the request runs, and a new session must never inherit its result.
+    fn check_disc_key(detail: &GameDetail, disc: PathBuf) -> play::MissingKey {
+        let id = detail.id;
+        let platform = detail.platform_id;
+        Box::new(move |ui| {
+            ui.on_retry_game(move || {
+                with_controller(|c| c.game_retry.set(Some((id, None))));
+            });
+            with_controller(|c| {
+                let Some(client) = c.client.borrow().clone().filter(|_| !c.offline.get()) else {
+                    ui.set_key_status(
+                        tr!("Offline. Add the key locally or reconnect to RomM.").into(),
+                    );
+                    ui.set_can_retry(true);
+                    return;
+                };
+                ui.set_key_status(tr!("Checking RomM for updated Wii U keys…").into());
+                let window = ui.as_weak();
+                c.shared.rt.spawn(async move {
+                    let result = crate::cemu::refresh(&client, platform, id, &disc, &paths::system_dir()).await;
+                    let _ = window.upgrade_in_event_loop(move |ui| {
+                        let status = match result {
+                            Ok(true) => tr!("New Wii U keys downloaded. Retry to check this disc."),
+                            Ok(false) => tr!("No new keys found. Add the disc key to keys.txt in RomM’s Wii U firmware or locally."),
+                            Err(_) => tr!("Could not check Wii U keys on RomM. Check your connection or add the key locally."),
+                        };
+                        ui.set_key_status(status.into());
+                        ui.set_can_retry(true);
+                    });
+                });
+            });
+        })
+    }
+
     /// Vulkan let the running game down, so it's played again without it once it has closed.
     fn graphics_failed(&self, core: &'static CoreInfo, failure: play::GraphicsFailure) {
         let Some(id) = self.playing.borrow().as_ref().map(|d| d.id) else {
@@ -1814,14 +1849,14 @@ impl Controller {
                     "Vulkan failed, so the emulator is set to OpenGL and the game starts again"
                 );
                 self.keep_on_opengl(core);
-                self.graphics_retry.set(Some((id, None)));
+                self.game_retry.set(Some((id, None)));
             }
             play::GraphicsFailure::Unconfirmed => {
                 tracing::warn!(
                     emulator = core.id,
                     "the emulator died on Vulkan before its first frame, so the game is tried once on OpenGL"
                 );
-                self.graphics_retry.set(Some((id, Some(core.id))));
+                self.game_retry.set(Some((id, Some(core.id))));
             }
         }
     }
@@ -1842,24 +1877,24 @@ impl Controller {
         ));
     }
 
-    /// Starts the game whose Vulkan graphics failed again, once nothing of it is still running
+    /// Restarts the game after a graphics or disc key failure, once nothing is still running
     /// or syncing, and only while its page is still the one open.
-    pub(super) fn retry_without_vulkan(&self) {
+    pub(super) fn retry_after_close(&self) {
         match plan_retry(
             self.running.borrow().is_some(),
             self.syncing_game.get().is_some(),
             !self.syncs.borrow().is_empty(),
             self.quitting.get(),
-            self.graphics_retry.get(),
+            self.game_retry.get(),
             self.current_game().map(|g| g.id),
         ) {
             Retry::Wait => {}
             Retry::Drop => {
-                self.graphics_retry.take();
+                self.game_retry.take();
                 self.graphics_notice.take();
             }
             Retry::Launch(trial) => {
-                self.graphics_retry.take();
+                self.game_retry.take();
                 self.opengl_trial.set(trial);
                 self.prepare_game(self.played_slot.get());
             }
@@ -1895,13 +1930,13 @@ impl Controller {
         let running = self.running.borrow_mut().take();
         self.game_mappings.borrow_mut().take();
         self.opengl_trying.take();
-        if let (Some(running), Some(_)) = (&running, self.graphics_retry.get()) {
+        if let (Some(running), Some(_)) = (&running, self.game_retry.get()) {
             // The game starts again on the same saves, so the old emulator has to be gone first.
             running.wait_exit(RETRY_AFTER);
         }
         // Set when the emulator was moved to OpenGL and its game then never showed a picture.
         let unseen_notice = self
-            .graphics_retry
+            .game_retry
             .get()
             .is_none()
             .then(|| self.graphics_notice.take())
@@ -1930,7 +1965,7 @@ impl Controller {
                 self.game_status(id, notice);
             }
         }
-        self.retry_without_vulkan();
+        self.retry_after_close();
     }
 
     pub(super) fn delete_game(&self) {

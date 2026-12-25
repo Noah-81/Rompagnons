@@ -25,6 +25,7 @@ use std::time::Duration;
 use tokio::sync::watch;
 use tr::tr;
 
+pub type MissingKey = Box<dyn FnOnce(&GameWindow)>;
 pub type SavePorts = Box<dyn Fn(Vec<(u8, u32)>)>;
 /// A key change made from the pause menu's key panel, handed to the main window so it lands
 /// in the one `Mappings` it owns and is saved under the same `mappings` key. Returns what
@@ -87,6 +88,7 @@ pub struct GameOptions {
     /// Told when Vulkan fails, for a game that can be played again without it; the game then
     /// closes by itself.
     pub graphics_failed: Option<GraphicsFailed>,
+    pub missing_key: Option<MissingKey>,
     pub first_frame: Box<dyn Fn()>,
     pub options: Vec<(String, String)>,
     pub screen_layout: ScreenLayout,
@@ -241,6 +243,7 @@ pub fn run(
             install_system: false,
             disc_cache: None,
             graphics_failed: None,
+            missing_key: None,
             first_frame: Box::new(|| {}),
             options: as_romp.map_or_else(Vec::new, |id| crate::cores::default_options(id, vulkan)),
             screen_layout: as_romp.map_or(ScreenLayout::Single, crate::cores::screen_layout),
@@ -299,16 +302,21 @@ fn died_early_on_vulkan(
     vulkan && !said_why && !frame_shown && code != Some(0)
 }
 
-/// Whether the run's end is a failed resume: a save was loading, the emulator said no why,
-/// the graphics are not to blame, and it stopped within the grace period.
+/// Whether this event is a failed resume: a save was loading, the emulator said no why,
+/// the graphics are not to blame, and it stopped within the grace period. Only the end of the
+/// run counts: anything else the runner says means the game is still going.
 fn failed_resume(
     resumed: bool,
     vulkan_reported: bool,
     graphics_blamed: bool,
     within_grace: bool,
-    code: Option<i32>,
+    event: &SessionEvent,
 ) -> bool {
-    resumed && !vulkan_reported && !graphics_blamed && within_grace && code != Some(0)
+    resumed
+        && !vulkan_reported
+        && !graphics_blamed
+        && within_grace
+        && matches!(event, SessionEvent::Ended { code, .. } if *code != Some(0))
 }
 
 struct Game {
@@ -1844,6 +1852,9 @@ impl Game {
             }
             return true;
         }
+        if !self.primary().get_failure().is_empty() {
+            return false;
+        }
         if self.computer {
             let menu_key = text.chars().eq([char::from(slint::platform::Key::F12)]);
             if menu_key {
@@ -1883,11 +1894,12 @@ impl Game {
         if !active {
             self.capture_mouse(false);
         }
+        // Smoke tests must produce frames even when another window has focus.
         if active {
             if self.focus_paused.replace(false) && !self.menu_open.get() {
                 self.set_paused(false);
             }
-        } else if self.pause_unfocused.get() && !self.paused.get() {
+        } else if self.smoke.is_none() && self.pause_unfocused.get() && !self.paused.get() {
             self.focus_paused.set(true);
             self.set_paused(true);
         }
@@ -2127,10 +2139,12 @@ pub fn launch(
         let states_dir = opts.states_dir.clone();
         let vulkan = opts.vulkan;
         let graphics_failed = opts.graphics_failed;
+        let mut missing_key = opts.missing_key;
         let first_frame = opts.first_frame;
         let mut frame_shown = false;
         let mut said_why = false;
         let mut vulkan_reported = false;
+        let mut ended = false;
         move || {
             let Some(game) = weak.upgrade() else { return };
             if let Some(nuzlocke) = game.nuzlocke.borrow_mut().as_mut() {
@@ -2146,6 +2160,9 @@ pub fn launch(
                 }
             }
             let ui = game.primary();
+            if ended && game.smoke.is_none() {
+                return;
+            }
             let (inputs, states): (Vec<_>, Vec<_>) = {
                 let mut pads = gamepads.borrow_mut();
                 pads.poll();
@@ -2368,18 +2385,25 @@ pub fn launch(
                     && matches!(&event, SessionEvent::Ended { code, .. }
                         if died_early_on_vulkan(vulkan, said_why, frame_shown, *code));
                 // A runner stopped by its graphics didn't fail to load the save.
-                let ended_code = match &event {
-                    SessionEvent::Ended { code, .. } => *code,
-                    _ => None,
-                };
                 let failed_resume = failed_resume(
                     resumed,
                     vulkan_reported,
                     died_early,
                     launched.elapsed() < RESUME_GRACE,
-                    ended_code,
+                    &event,
                 );
+                if matches!(event, SessionEvent::Ended { .. }) {
+                    ended = true;
+                    game.capture_mouse(false);
+                    // Left open behind the error, the key panel would go on taking every key.
+                    game.close_keys();
+                }
                 handle_event(ui, event, &game.finish, &started);
+                if ended && !closing.get() && crate::cemu::missing_key(&ui.get_failure()) {
+                    if let Some(check) = missing_key.take() {
+                        check(ui);
+                    }
+                }
                 if let (true, Some(failed)) = (died_early, &graphics_failed) {
                     failed(GraphicsFailure::Unconfirmed);
                     (game.finish)();
@@ -2388,7 +2412,7 @@ pub fn launch(
                     if let Err(e) = crate::saves::set_aside_auto_state(&states_dir) {
                         tracing::warn!("setting aside the automatic save: {e}");
                     }
-                    ui.set_status(
+                    ui.set_resume_advice(
                         tr!("The game couldn't continue from where you left off, so that automatic save was set aside. Start the game again to play from the beginning or from a save slot.").into(),
                     );
                 }
@@ -2758,22 +2782,19 @@ fn handle_event(
             ui.set_status(unpacking_text(percent).into());
         }
         SessionEvent::Runner(RunnerMsg::Exited { error: Some(error) }) => {
-            ui.set_status(error.into());
+            ui.set_failure(error.into());
         }
         SessionEvent::Runner(_) => {}
-        SessionEvent::Ended { code: Some(0), .. } => finish(),
+        SessionEvent::Ended { code: Some(0), .. } if ui.get_failure().is_empty() => finish(),
         SessionEvent::Ended { code, log_tail } => {
             let code = code.map_or(tr!("a signal"), |c| tr!("code {}", c));
-            let log = log_tail
-                .iter()
-                .rev()
-                .take(8)
-                .rev()
-                .cloned()
-                .collect::<Vec<_>>()
-                .join("\n");
             let stopped = tr!("The emulator stopped ({code}).", code);
-            ui.set_status(format!("{stopped}\n{log}").into());
+            if ui.get_failure().is_empty() {
+                ui.set_failure(stopped.clone().into());
+                ui.set_diagnostics(log_tail.join("\n").into());
+            } else {
+                ui.set_diagnostics(format!("{stopped}\n\n{}", log_tail.join("\n")).into());
+            }
         }
     }
 }
@@ -2872,6 +2893,47 @@ mod tests {
     }
 
     #[test]
+    fn shutdown_keeps_the_load_error_and_the_entire_log_tail() {
+        struct Display;
+        impl slint::platform::Platform for Display {
+            fn create_window_adapter(
+                &self,
+            ) -> Result<Rc<dyn slint::platform::WindowAdapter>, slint::PlatformError> {
+                Ok(
+                    slint::platform::software_renderer::MinimalSoftwareWindow::new(
+                        Default::default(),
+                    ),
+                )
+            }
+        }
+        slint::platform::set_platform(Box::new(Display)).unwrap();
+        let ui = GameWindow::new().unwrap();
+        let started = RefCell::new(None);
+        let finish: Rc<dyn Fn()> = Rc::new(|| panic!("dismissed the error"));
+        handle_event(
+            &ui,
+            SessionEvent::Runner(RunnerMsg::Exited {
+                error: Some("Missing disc key".into()),
+            }),
+            &finish,
+            &started,
+        );
+        let log_tail: Vec<_> = (0..40).map(|i| format!("line {i}")).collect();
+        let log = log_tail.join("\n");
+        handle_event(
+            &ui,
+            SessionEvent::Ended {
+                code: None,
+                log_tail,
+            },
+            &finish,
+            &started,
+        );
+        assert_eq!(ui.get_failure(), "Missing disc key");
+        assert!(ui.get_diagnostics().ends_with(&log));
+    }
+
+    #[test]
     fn only_a_silent_death_before_the_first_frame_on_vulkan_blames_the_graphics() {
         use super::died_early_on_vulkan as died;
         assert!(died(true, false, false, Some(1)));
@@ -2885,6 +2947,10 @@ mod tests {
     #[test]
     fn a_vulkan_death_before_the_first_frame_is_not_a_failed_resume() {
         use super::{died_early_on_vulkan as died, failed_resume};
+        let ended = |code| SessionEvent::Ended {
+            code,
+            log_tail: Vec::new(),
+        };
         // Vulkan took the runner down before any frame: the graphics are to blame, so the
         // automatic save is not set aside and no resume failure is shown.
         let graphics_blamed = died(true, false, false, Some(-1073741819));
@@ -2894,35 +2960,51 @@ mod tests {
             false,
             graphics_blamed,
             true,
-            Some(-1073741819)
+            &ended(Some(-1073741819))
         ));
         // A real failed resume keeps its behaviour: a frame was shown, or it ran on OpenGL.
         assert!(!died(true, false, true, Some(1)), "a frame was shown");
-        assert!(failed_resume(true, false, false, true, Some(1)));
+        assert!(failed_resume(true, false, false, true, &ended(Some(1))));
         assert!(!died(false, false, false, Some(1)), "on OpenGL");
         assert!(failed_resume(
             true,
             false,
             died(false, false, false, Some(1)),
             true,
-            Some(1)
+            &ended(Some(1))
         ));
         assert!(
-            !failed_resume(true, false, false, false, Some(1)),
+            !failed_resume(true, false, false, false, &ended(Some(1))),
             "after the grace period"
         );
         assert!(
-            !failed_resume(true, true, false, true, Some(1)),
+            !failed_resume(true, true, false, true, &ended(Some(1))),
             "the emulator said why"
         );
         assert!(
-            !failed_resume(false, false, false, true, Some(1)),
+            !failed_resume(false, false, false, true, &ended(Some(1))),
             "nothing was resumed"
         );
         assert!(
-            !failed_resume(true, false, false, true, Some(0)),
+            !failed_resume(true, false, false, true, &ended(Some(0))),
             "it closed cleanly"
         );
+    }
+
+    #[test]
+    fn a_resumed_game_that_starts_keeps_its_automatic_save() {
+        for message in [
+            RunnerMsg::Unpacking { percent: 10 },
+            RunnerMsg::Started {
+                core_name: "mGBA".into(),
+                core_version: "0.11".into(),
+                fps: 60.0,
+                sample_rate: 48000.0,
+            },
+        ] {
+            let event = SessionEvent::Runner(message);
+            assert!(!super::failed_resume(true, false, false, true, &event));
+        }
     }
 
     use super::*;

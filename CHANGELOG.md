@@ -4,6 +4,24 @@ All notable changes to Rompagnons are listed here. The format follows [Keep a Ch
 
 ## [Unreleased]
 
+## [0.25.0] - 2026-12-20
+
+### Added
+
+- Play Wii U games with Cemu, switch between the TV and GamePad, remap the GamePad and sync in-game saves with RomM. RomP can fetch your disc keys from RomM's Wii U firmware folder or alongside a game. If a key is missing, you can retry after RomP checks for updates or you add the key locally.
+- Choose **Show details** in the game window to see the emulator's error and recent log messages when a game fails to load or stops unexpectedly.
+- Game logs now flag individual slow frames and show time spent in the emulator, waiting for the previous image and preparing the frame for display.
+
+### Changed
+
+- Vulkan games use asynchronous frame readback so the emulator can keep running while RomP prepares the previous frame for display.
+
+### Fixed
+
+- RomP adjusts frame pacing when a libretro core changes its frame rate during play.
+- Pausing a game no longer skews the frame rate in the log.
+- The **Sharpened 3D** look (SMAA + FSR) now works on macOS.
+
 ## [0.24.0] - 2026-12-13
 
 ### Added
@@ -434,7 +452,8 @@ First release, for macOS and Linux.
 - Two windows for Nintendo DS screens, and rotated screens for vertical arcade games.
 - Interface sizes of 1x, 1.5x and 2x, and the window, last view and scroll position remembered between runs.
 
-[Unreleased]: https://github.com/RompEmu/RomP/compare/v0.24.0...HEAD
+[Unreleased]: https://github.com/RompEmu/RomP/compare/v0.25.0...HEAD
+[0.25.0]: https://github.com/RompEmu/RomP/compare/v0.24.0...v0.25.0
 [0.24.0]: https://github.com/RompEmu/RomP/compare/v0.23.1...v0.24.0
 [0.23.1]: https://github.com/RompEmu/RomP/compare/v0.23.0...v0.23.1
 [0.23.0]: https://github.com/RompEmu/RomP/compare/v0.22.0...v0.23.0

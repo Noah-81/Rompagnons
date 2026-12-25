@@ -313,6 +313,11 @@ static CORE_LICENSES: &[(&str, &str, &str)] = &[
         "https://github.com/Vita3K/Vita3K/blob/master/COPYING.txt",
     ),
     (
+        "cemu",
+        "MPL-2.0",
+        "https://github.com/WizzardSK/cemu-libretro/blob/HEAD/LICENSE.txt",
+    ),
+    (
         "dolphin",
         "GPL-2.0 or later",
         "https://github.com/libretro/dolphin/blob/master/COPYING",
@@ -361,6 +366,11 @@ pub fn notices() -> Vec<Notice> {
     }
     if cfg!(target_os = "macos") {
         notices.push(MOLTENVK);
+        notices.push(notice(
+            "libusb",
+            "LGPL-2.1 or later",
+            "https://github.com/libusb/libusb/blob/master/COPYING",
+        ));
     }
     notices.push(PLEX_ARABIC);
     notices.push(INTER);
